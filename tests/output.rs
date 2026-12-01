@@ -49,8 +49,8 @@ fn zip_contains_only_non_ignored() {
 fn copy_contains_only_non_ignored_and_keeps_mtime() {
     let t = setup();
     let root = t.path().join("Proj");
-    let old = filetime::FileTime::from_unix_time(1_600_000_000, 0);
-    filetime::set_file_mtime(root.join("src/main.rs"), old).unwrap();
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    fs::set_times(root.join("src/main.rs"), fs::FileTimes::new().set_modified(old)).unwrap();
 
     let dst = t.path().join("Copy");
     let (_, r) = walk(&root, &Default::default()).unwrap();
@@ -62,5 +62,5 @@ fn copy_contains_only_non_ignored_and_keeps_mtime() {
     assert!(!dst.join("a.log").exists());
     assert!(!dst.join("target").exists());
     let meta = fs::metadata(dst.join("src/main.rs")).unwrap();
-    assert_eq!(filetime::FileTime::from_last_modification_time(&meta), old);
+    assert_eq!(meta.modified().unwrap(), old);
 }

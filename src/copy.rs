@@ -1,10 +1,9 @@
 //! 走査結果を別フォルダにコピーする。
 
-use std::fs;
+use std::fs::{self, FileTimes};
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use filetime::FileTime;
 
 use crate::walker::Entry;
 
@@ -26,8 +25,8 @@ pub fn copy_entries(entries: &[Entry], dst: &Path) -> Result<CopyStats> {
         if entry.is_dir {
             fs::create_dir_all(&target)
                 .with_context(|| format!("フォルダを作成できません: {}", target.display()))?;
-            if let Ok(meta) = fs::metadata(&entry.path) {
-                dir_times.push((target, FileTime::from_last_modification_time(&meta)));
+            if let Ok(mtime) = fs::metadata(&entry.path).and_then(|m| m.modified()) {
+                dir_times.push((target, mtime));
             }
             stats.dirs += 1;
         } else {
@@ -38,8 +37,8 @@ pub fn copy_entries(entries: &[Entry], dst: &Path) -> Result<CopyStats> {
             let bytes = fs::copy(&entry.path, &target).with_context(|| {
                 format!("コピーできません: {} -> {}", entry.path.display(), target.display())
             })?;
-            let meta = fs::metadata(&entry.path)?;
-            filetime::set_file_mtime(&target, FileTime::from_last_modification_time(&meta))
+            let mtime = fs::metadata(&entry.path)?.modified()?;
+            fs::set_times(&target, FileTimes::new().set_modified(mtime))
                 .with_context(|| format!("更新日時を設定できません: {}", target.display()))?;
             stats.files += 1;
             stats.bytes += bytes;
@@ -48,7 +47,7 @@ pub fn copy_entries(entries: &[Entry], dst: &Path) -> Result<CopyStats> {
 
     // ファイル書き込みでフォルダの更新日時が変わるので、最後に深い順で設定する
     for (dir, time) in dir_times.into_iter().rev() {
-        let _ = filetime::set_file_mtime(&dir, time);
+        let _ = fs::set_times(&dir, FileTimes::new().set_modified(time));
     }
     Ok(stats)
 }
