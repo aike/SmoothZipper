@@ -1,0 +1,114 @@
+# main への push でテストを実行し、Cargo.toml の version に対応する
+# Release (v<version>) がまだ無ければ、ビルドして Release を作成する。
+# → リリースしたいときは Cargo.toml の version を上げて push するだけ。
+name: CI / Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      release: ${{ steps.ver.outputs.release }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(grep -m1 '^version *=' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if gh release view "v$version" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "v$version は既にリリース済みのためスキップします"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "v$version をリリースします"
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  test:
+    strategy:
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo test --locked
+
+  build:
+    needs: [prepare, test]
+    if: needs.prepare.outputs.release == 'true'
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows-x64
+          - os: macos-latest
+            name: macos-universal
+    runs-on: ${{ matrix.os }}
+    env:
+      ASSET: smoothzipper-v${{ needs.prepare.outputs.version }}-${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --release --locked
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path target/release/smoothzipper.exe, README.md -DestinationPath "dist/$env:ASSET.zip"
+
+      - name: Build (macOS universal)
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          mkdir -p pkg dist
+          lipo -create -output pkg/smoothzipper \
+            target/aarch64-apple-darwin/release/smoothzipper \
+            target/x86_64-apple-darwin/release/smoothzipper
+          cp README.md pkg/
+          tar -czf "dist/$ASSET.tar.gz" -C pkg smoothzipper README.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+
+  release:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          ls -l dist
+          gh release create "v$VERSION" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "SmoothZipper v$VERSION" \
+            --generate-notes
