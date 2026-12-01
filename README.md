@@ -9,10 +9,7 @@ GitHub の Releases から自分の OS 用のファイルをダウンロード�
 - Windows: `smoothzipper-v<version>-windows-x64.zip`
 - macOS: `smoothzipper-v<version>-macos-universal.tar.gz`（Apple Silicon / Intel 両対応）
 
-macOS でダウンロードしたバイナリは署名していないため、初回は次で隔離属性を外す:
-```sh
-xattr -d com.apple.quarantine ./smoothzipper
-```
+macOS 版は Developer ID で署名し、Apple の公証を受けている。
 
 ## 使い方
 

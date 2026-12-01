@@ -83,8 +83,72 @@ jobs:
           lipo -create -output pkg/smoothzipper \
             target/aarch64-apple-darwin/release/smoothzipper \
             target/x86_64-apple-darwin/release/smoothzipper
+
+      # Developer ID で署名し、Apple の公証を受ける。必要な Secrets:
+      #   MACOS_CERT_P12 (.p12 を base64 化したもの), MACOS_CERT_PASSWORD,
+      #   APPLE_ID, APPLE_TEAM_ID, APPLE_APP_PASSWORD (App 用パスワード)
+      - name: Sign & notarize (macOS)
+        if: runner.os == 'macOS'
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          for v in MACOS_CERT_P12 MACOS_CERT_PASSWORD APPLE_ID APPLE_TEAM_ID APPLE_APP_PASSWORD; do
+            if [ -z "${!v}" ]; then echo "::error::Secret $v が設定されていません"; exit 1; fi
+          done
+
+          # 一時キーチェーンに証明書を取り込む
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD=$(openssl rand -base64 24)
+          echo "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 3600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" \
+            -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s \
+            -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+          security list-keychains -d user -s "$KEYCHAIN" \
+            $(security list-keychains -d user | tr -d '"')
+
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" \
+            | awk '/Developer ID Application/ { print $2; exit }')
+          if [ -z "$IDENTITY" ]; then
+            echo "::error::Developer ID Application 証明書が見つかりません"; exit 1
+          fi
+
+          # 署名（公証には hardened runtime とタイムスタンプが必須）
+          codesign --force --timestamp --options runtime \
+            --keychain "$KEYCHAIN" --sign "$IDENTITY" pkg/smoothzipper
+          codesign --verify --strict --verbose=2 pkg/smoothzipper
+
+          # 公証（単体バイナリは staple できないので提出のみ。Gatekeeper がオンラインで確認する）
+          ditto -c -k pkg/smoothzipper "$RUNNER_TEMP/notarize.zip"
+          result=$(xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
+            --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_PASSWORD" --wait --output-format json)
+          echo "$result"
+          status=$(echo "$result" | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])')
+          if [ "$status" != "Accepted" ]; then
+            id=$(echo "$result" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+            xcrun notarytool log "$id" --apple-id "$APPLE_ID" \
+              --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" || true
+            echo "::error::公証に失敗しました (status: $status)"; exit 1
+          fi
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: |
           cp README.md pkg/
           tar -czf "dist/$ASSET.tar.gz" -C pkg smoothzipper README.md
+
+      - name: Remove signing keychain (macOS)
+        if: always() && runner.os == 'macOS'
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
 
       - uses: actions/upload-artifact@v4
         with:
